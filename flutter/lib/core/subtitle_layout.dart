@@ -116,7 +116,13 @@ class SubtitleLayoutGeometry {
       }
     }
     for (final t in concrete) {
-      if (t.isDefault == true) return t;
+      // `SubtitleTrack.isDefault` only exists in newer media-kit releases;
+      // the Predidit fork still uses the older track model, so probe safely.
+      try {
+        if ((t as dynamic).isDefault == true) return t;
+      } on NoSuchMethodError {
+        break;
+      }
     }
     return concrete.isNotEmpty ? concrete.first : null;
   }

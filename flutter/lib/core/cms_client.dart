@@ -131,7 +131,21 @@ class CmsClient {
       readBytes: _getPluginArtifactBytes,
       listShare: _listCloudShare,
       listShareWithCancellation: (url, cancel) =>
-          runSourceOperation(() => _listCloudShare(url), cancellation: cancel));
+          runSourceOperation(() => _listCloudShare(url), cancellation: cancel),
+      sharePriorityReader: () async {
+        final storage = await StorageService.init();
+        return (
+          order: storage.driveOrder,
+          prioritizeLoggedIn: storage.prioritizeLoggedInDrives,
+          hasCustomOrder: storage.hasCustomDriveOrder,
+          loggedIn: {
+            if (storage.quarkCookie.trim().isNotEmpty) 'quark',
+            if (storage.ucCookie.trim().isNotEmpty) 'uc',
+            if (storage.baiduCookie.trim().isNotEmpty) 'baidu',
+            if (storage.aliToken.trim().isNotEmpty) 'ali',
+          },
+        );
+      });
 
   Future<Uint8List> _getPluginArtifactBytes(
     String url,
@@ -1372,11 +1386,15 @@ class CmsClient {
     return value['verified'] as bool;
   }
 
-  Future<String> _callJs(CmsSite site, String method, List<Object?> args) async {
+  Future<String> _callJs(CmsSite site, String method, List<Object?> args,
+      {void Function(String partialDetailJson)? onPartialDetail}) async {
     final cancellation = Zone.current[_cancelKey] as Completer<void>?;
     final generation = JsSourceHost.generation;
     final pythonGeneration = _pythonHost.generation;
-    if (WoggSource.supports(site)) return _wogg.invoke(site, method, args, cancellation: cancellation);
+    if (WoggSource.supports(site)) {
+      return _wogg.invoke(site, method, args,
+          cancellation: cancellation, onPartialDetail: onPartialDetail);
+    }
     if (GuardSource.supports(site)) return _guard.invoke(site, method, args, cancellation: cancellation);
     if (site.isDrpySource) return _drpy.invoke(site, method, args, cancellation: cancellation);
     final cachedRule = await _drpy.callCached(site, method, args, cancellation: cancellation);
@@ -2356,7 +2374,7 @@ class CmsClient {
     }
   }
 
-  static const Duration _detailCacheTtl = Duration(minutes: 5);
+  static const Duration _detailCacheTtl = Duration(minutes: 30);
   static const Duration _detailEmptyCacheTtl = Duration(minutes: 5);
   static const int _maxDetailCacheEntries = 48;
   final Map<String, ({CmsVideo video, DateTime expiresAt, bool needsRefresh})>
@@ -3281,15 +3299,40 @@ class CmsClient {
       return ExternalMediaLibrary.detail(site, fallback);
     }
     if (_usesJs(site)) {
-      final raw = await _callJs(site, 'detail', [fallback.id,
-        if (WoggSource.supports(site)) ...[fallback.title, fallback.year],
-      ]);
+      final isWogg = WoggSource.supports(site);
+      final partialDetailCb = Zone.current[_partialDetailKey]
+          as void Function(CmsSite owner, CmsVideo partial)?;
+      final raw = await _callJs(
+        site,
+        'detail',
+        [
+          fallback.id,
+          if (isWogg) ...[fallback.title, fallback.year],
+        ],
+        // WoGG resolves original shares into playable lines inside its detail
+        // response. Stream each resolved share to the detail page immediately
+        // instead of making the user wait for the slowest share.
+        onPartialDetail: isWogg && partialDetailCb != null
+            ? (partialRaw) {
+                if (_sourceCancelled()) return;
+                try {
+                  final partial = _parseCmsDetailResponse(
+                    partialRaw,
+                    fallback,
+                    wrapScheme: null,
+                    allowXml: false,
+                  );
+                  partialDetailCb(site, _mergeDetail(partial, fallback));
+                } catch (_) {}
+              }
+            : null,
+      );
       // Old versions could cache a different provider under this source. Empty
       // plugin responses must not revive those cached playback lines.
       return _parseCmsDetailResponse(
         raw,
         fallback,
-        wrapScheme: WoggSource.supports(site) ? null : 'mmjs',
+        wrapScheme: isWogg ? null : 'mmjs',
         allowXml: false,
       );
     }

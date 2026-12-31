@@ -34,7 +34,6 @@ dependencies:
   flutter_secure_storage: 9.2.4
   media_kit: ^1.1.11
   media_kit_video: ^1.2.5
-  media_kit_libs_video: ^1.0.5
   fvp: ^0.40.0
 
 dev_dependencies:
@@ -63,3 +62,26 @@ flutter:
     - assets/ui-spec/badge-rules.json
     - assets/demo/
     - assets/shaders/anime4k/
+
+# Linux GPU rendering experiment: Predidit's media-kit fork (fixed Flutter 3.38
+# Linux H/W renderer: isolated EGL on native display, dedicated GL thread,
+# triple-buffered texture, gpu-next/libplacebo + zero-copy VAAPI).
+dependency_overrides:
+  media_kit:
+    git:
+      url: https://github.com/Predidit/media-kit.git
+      ref: 733f5d6b87fdec8773bd13b89225cbd54df2ccc3
+      path: ./media_kit
+  media_kit_video:
+    git:
+      url: https://github.com/Predidit/media-kit.git
+      ref: 733f5d6b87fdec8773bd13b89225cbd54df2ccc3
+      path: ./media_kit_video
+  # Fork pins wakelock_plus 1.3.3 whose package_info_plus range (<9) clashes
+  # with this app's package_info_plus 9.0.1; 1.5.2 is API-compatible and was
+  # already the resolved version before the switch.
+  wakelock_plus: 1.5.2
+  # Fork's media_kit needs js ^0.7.1; flutter_secure_storage_web 1.2.1 (web-only,
+  # not built for Linux) still asks for ^0.6.3. Overriding js satisfies the
+  # solver; the web plugin is not part of the Linux build.
+  js: 0.7.1

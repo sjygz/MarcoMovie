@@ -485,15 +485,15 @@ void main() {
     expect(jsonEncode(result['lines']), isNot(contains('listingWarning')));
   });
 
-  test('detail runs at most three shares concurrently and keeps original order',
+  test('detail runs at most five shares concurrently and keeps original order',
       () async {
-    final gates = [for (var i = 0; i < 5; i++) Completer<List<CmsEpisode>>()];
+    final gates = [for (var i = 0; i < 7; i++) Completer<List<CmsEpisode>>()];
     final started = <int>[];
     var active = 0;
     var peak = 0;
     final source = adapter(
         (_, __) async => shareDetail([
-              for (var i = 0; i < 5; i++) 'https://pan.quark.cn/s/share$i',
+              for (var i = 0; i < 7; i++) 'https://pan.quark.cn/s/share$i',
             ]), listShare: (url) async {
       final id = int.parse(url.substring(url.length - 1));
       started.add(id);
@@ -506,22 +506,109 @@ void main() {
       }
     });
     final future = source.invoke(site(), 'detail', ['42']);
-    await until(() => started.length == 3);
-    expect(started, [0, 1, 2]);
+    await until(() => started.length == 5);
+    expect(started, [0, 1, 2, 3, 4]);
     List<CmsEpisode> result(int id) =>
         [CmsEpisode(name: 'file-$id', url: 'mmcloud://uc?fid=$id')];
     gates[2].complete(result(2));
-    await until(() => started.length == 4);
+    await until(() => started.length == 6);
+    expect(started, [0, 1, 2, 3, 4, 5]);
     gates[1].completeError(const FormatException('expired share'));
-    await until(() => started.length == 5);
+    await until(() => started.length == 7);
     gates[4].complete(result(4));
     gates[3].complete(result(3));
     gates[0].complete(result(0));
+    gates[6].complete(result(6));
+    gates[5].complete(result(5));
     final video = jsonDecode(await future)['list'][0];
-    expect(peak, 3);
+    expect(peak, 5);
     expect(video['lines'].map((line) => line['name']),
-        ['原线A 1', '原线C 3', '原线D 4', '原线E 5']);
+        ['原线A 1', '原线C 3', '原线D 4', '原线E 5', '原线F 6', '原线G 7']);
     expect(video['wogg_share_errors'][0]['line'], '原线B 2');
+  });
+
+  test('detail streams resolved shares early and prioritizes logged-in drives',
+      () async {
+    final gates = <String, Completer<List<CmsEpisode>>>{
+      'https://pan.baidu.com/s/baidu1': Completer<List<CmsEpisode>>(),
+      'https://drive.uc.cn/s/uc1': Completer<List<CmsEpisode>>(),
+      'https://pan.quark.cn/s/quark1': Completer<List<CmsEpisode>>(),
+    };
+    final started = <String>[];
+    final partials = <Map<String, dynamic>>[];
+    final source = WoggSource(
+      read: (_, __) async => shareDetail([
+        'https://pan.baidu.com/s/baidu1',
+        'https://drive.uc.cn/s/uc1',
+        'https://pan.quark.cn/s/quark1',
+      ]),
+      readBytes: (_, __) async => Uint8List(0),
+      listShare: (_) async => throw StateError('unused'),
+      sharePriorityReader: () async => (
+        order: const ['quark', 'uc', 'baidu', 'ali'],
+        prioritizeLoggedIn: true,
+        hasCustomOrder: false,
+        loggedIn: const {'quark'},
+      ),
+      listShareWithCancellation: (url, _) async {
+        started.add(url);
+        return gates[url]!.future;
+      },
+    );
+    final future = source.invoke(
+      site(),
+      'detail',
+      ['42'],
+      onPartialDetail: (raw) {
+        partials.add((jsonDecode(raw) as Map<String, dynamic>)['list'][0]);
+      },
+    );
+    await until(() => started.length == 3);
+    // Quark is logged in, so it is resolved before UC and Baidu.
+    expect(started.first, 'https://pan.quark.cn/s/quark1');
+    expect(partials, isEmpty);
+    gates['https://pan.quark.cn/s/quark1']!
+        .complete(const [CmsEpisode(name: 'ep1', url: 'mmwogg://quark?fid=1')]);
+    await until(() => partials.isNotEmpty);
+    expect(partials.last['lines'].single['name'], '原线C 3');
+    expect(
+      (partials.last['lines'].single['episodes'] as List).single['url'],
+      'mmwogg://quark?fid=1',
+    );
+    gates['https://pan.baidu.com/s/baidu1']!
+        .complete(const [CmsEpisode(name: 'ep2', url: 'mmcloud://baidu?fid=2')]);
+    gates['https://drive.uc.cn/s/uc1']!
+        .complete(const [CmsEpisode(name: 'ep3', url: 'mmcloud://uc?fid=3')]);
+    final video = jsonDecode(await future)['list'][0];
+    expect(video['lines'].length, 3);
+  });
+
+  test(
+      'detail cancellation cancels active shares and never starts queued shares',
+      () async {
+    final cancelled = Completer<void>();
+    var started = 0;
+    var signalled = 0;
+    final source = WoggSource(
+      read: (_, __) async => shareDetail(
+          [for (var i = 0; i < 6; i++) 'https://pan.quark.cn/s/share$i']),
+      readBytes: (_, __) async => Uint8List(0),
+      listShare: (_) async => throw StateError('Must use cancellable callback'),
+      listShareWithCancellation: (_, cancel) async {
+        started++;
+        await cancel.future;
+        signalled++;
+        throw const FormatException('cancelled');
+      },
+    );
+    final pending =
+        source.invoke(site(), 'detail', ['42'], cancellation: cancelled);
+    final rejected = expectLater(pending, throwsFormatException);
+    await until(() => started == 5);
+    cancelled.complete();
+    await rejected;
+    expect(started, 5);
+    expect(signalled, 5);
   });
 
   test('share timeout signals its own cancellation and preserves other lines',
@@ -570,11 +657,11 @@ void main() {
     final pending =
         source.invoke(site(), 'detail', ['42'], cancellation: cancelled);
     final rejected = expectLater(pending, throwsFormatException);
-    await until(() => started == 3);
+    await until(() => started == 5);
     cancelled.complete();
     await rejected;
-    expect(started, 3);
-    expect(signalled, 3);
+    expect(started, 5);
+    expect(signalled, 5);
   });
 
   test('Baidu clipboard extraction code is preserved on its original URL',

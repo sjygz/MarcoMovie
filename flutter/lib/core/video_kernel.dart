@@ -604,6 +604,17 @@ class OhosPlatformPlayer extends PlatformPlayer {
 /// Unified video kernel binding [PlayerScreen] to `media_kit` (`libmpv`),
 /// Windows `MdkPlatformPlayer` (`libmdk` D3D11/MFT/DXVA iGPU-friendly engine),
 /// or `OhosPlatformPlayer` (`AVPlayer` + GPU Texture) on HarmonyOS NEXT.
+/// Creates a [Player] backed by [platform].
+///
+/// The Predidit media-kit fork does not expose `Player(platformPlayer: ...)`;
+/// it keeps the public `platform` field instead. Only the OHOS and MDK code
+/// paths use this helper (never reached on Linux).
+Player _playerWithPlatform(PlatformPlayer platform) {
+  final player = Player();
+  player.platform = platform;
+  return player;
+}
+
 class VideoKernel {
   static bool _mediaKitInitialized = false;
 
@@ -666,7 +677,12 @@ class VideoKernel {
                 !isMdkDebug
             ? VideoController(
                 debugPlayer,
-                configuration: VideoControllerConfiguration(hwdec: hwdec),
+                configuration: VideoControllerConfiguration(
+                  hwdec: hwdec,
+                  // Linux uses the fork's GPU path (isolated EGL on the native
+                  // display, dedicated GL render thread, triple-buffered
+                  // texture, gpu-next/libplacebo + zero-copy VAAPI).
+                ),
               )
             : null,
         ohosPlatform: isOhosDebug
@@ -681,7 +697,7 @@ class VideoKernel {
     if (OhosRuntime.isOhos) {
       final ohos = OhosPlatformPlayer();
       return VideoKernel._(
-        player: Player(platformPlayer: ohos),
+        player: _playerWithPlatform(ohos),
         mode: mode ?? VideoKernelMode.ohosHardwareHdr,
         ohosPlatform: ohos,
         debugSurface: debugVideoSurface,
@@ -702,7 +718,7 @@ class VideoKernel {
         debugBackend: debugMdkBackend,
       );
       return VideoKernel._(
-        player: Player(platformPlayer: mdkPlayer),
+        player: _playerWithPlatform(mdkPlayer),
         mode: mode ?? VideoKernelMode.windowsMdk,
         mdkPlatform: mdkPlayer,
         debugSurface: debugVideoSurface,
@@ -717,7 +733,9 @@ class VideoKernel {
       mediaKitController: debugVideoSurface == null
           ? VideoController(
               nativePlayer,
-              configuration: VideoControllerConfiguration(hwdec: hwdec),
+              configuration: VideoControllerConfiguration(
+                hwdec: hwdec,
+              ),
             )
           : null,
       debugSurface: debugVideoSurface,
@@ -811,7 +829,9 @@ class VideoKernel {
           ? const SubtitleViewConfiguration(visible: false)
           : const SubtitleViewConfiguration(),
     );
-    if (kIsWeb || defaultTargetPlatform != TargetPlatform.windows) return video;
+    if (kIsWeb || defaultTargetPlatform != TargetPlatform.windows) {
+      return video;
+    }
     return ValueListenableBuilder(valueListenable:WindowsGpuProfile.current,builder:(context,gpu,_)=> LayoutBuilder(builder: (context, bounds) {
       return WindowsVideoOutput(
         controller: mediaKitController!,

@@ -171,6 +171,26 @@ class DesktopPlayerWindow extends ChangeNotifier with WindowListener {
     }
   }
 
+  static bool get _isLinux =>
+      !kIsWeb && defaultTargetPlatform == TargetPlatform.linux;
+
+  /// Wayland applies fullscreen requests asynchronously: window_manager reads
+  /// GTK's `GDK_WINDOW_STATE_FULLSCREEN`, which GTK only updates after the
+  /// compositor's configure event, so an immediate read still reports the
+  /// previous state and a successful transition looks like a failure. Poll
+  /// briefly for the state to settle; X11 updates synchronously and returns
+  /// on the first read.
+  Future<bool> _waitForFullscreenState(bool full) async {
+    if (await windowManager.isFullScreen() == full) return true;
+    if (!_isLinux) return false;
+    final deadline = DateTime.now().add(const Duration(milliseconds: 1800));
+    while (DateTime.now().isBefore(deadline)) {
+      await Future<void>.delayed(const Duration(milliseconds: 40));
+      if (await windowManager.isFullScreen() == full) return true;
+    }
+    return false;
+  }
+
   Future<void> _setFullscreen(bool full) async {
     _changing = true;
     var wasFullscreen = false;
@@ -197,6 +217,8 @@ class DesktopPlayerWindow extends ChangeNotifier with WindowListener {
             }
           });
           await completed.future;
+        } else if (_isLinux) {
+          await _waitForFullscreenState(full);
         }
       }
       final actual = await windowManager.isFullScreen();

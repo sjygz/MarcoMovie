@@ -1,24 +1,38 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 
 import 'package:archive/archive.dart';
 import 'package:crypto/crypto.dart';
+import 'package:flutter/foundation.dart';
 import 'package:html/dom.dart';
 import 'package:html/parser.dart' as html;
-import 'package:meta/meta.dart';
 
 import 'models.dart';
 import 'resilient_http_client.dart';
 
+/// Netdisk preference snapshot used to resolve the most useful original share
+/// first (logged-in drives ahead of unauthenticated ones, user order kept).
+typedef WoggDrivePriority = ({
+  List<String> order,
+  bool prioritizeLoggedIn,
+  bool hasCustomOrder,
+  Set<String> loggedIn,
+});
+
 /// Data-only catalogue adapter for the original WoGG website. Android plugin
 /// bytes supply reviewed configuration; they are never loaded or executed.
 class WoggSource {
+  static const int _maxShareWorkers = 5;
+  // Once one share has produced playable episodes, slow trailing shares are
+  // capped so dead/rate-limited drives never hold up the full detail result.
+  static const Duration _trailingShareTimeout = Duration(seconds: 5);
+
   final Future<String> Function(String, Map<String, String>) read;
   final Future<Uint8List> Function(String, Map<String, String>) readBytes;
   final Future<List<CmsEpisode>> Function(String) listShare;
   final Future<List<CmsEpisode>> Function(String, Completer<void>)?
       listShareWithCancellation;
+  final Future<WoggDrivePriority> Function()? sharePriorityReader;
   final Duration shareTimeout;
   final _configs =
       <String, ({WoggPluginConfiguration value, DateTime expires})>{};
@@ -29,8 +43,13 @@ class WoggSource {
     required this.readBytes,
     required this.listShare,
     this.listShareWithCancellation,
+    this.sharePriorityReader,
     this.shareTimeout = const Duration(seconds: 18),
   });
+
+  static void _timing(String message) {
+    debugPrint('[WoggTiming] $message');
+  }
 
   static bool supports(CmsSite site) {
     if (site.type != 3 ||
@@ -263,7 +282,9 @@ class WoggSource {
   }
 
   Future<String> invoke(CmsSite site, String method, List<Object?> args,
-      {Completer<void>? cancellation, bool allowDetailRecovery = true}) async {
+      {Completer<void>? cancellation,
+      bool allowDetailRecovery = true,
+      void Function(String partialDetailJson)? onPartialDetail}) async {
     void check() {
       if (cancellation?.isCompleted == true) {
         throw const FormatException('搜索已取消');
@@ -280,6 +301,8 @@ class WoggSource {
           'detail': 'detailContent',
         }[method] ??
         method;
+    final detailWatch =
+        method == 'detailContent' ? (Stopwatch()..start()) : null;
     String path;
     final expectedTitle = method == 'detailContent' && args.length > 1
         ? args[1]?.toString().trim() ?? ''
@@ -308,7 +331,9 @@ class WoggSource {
       final id = candidates.single['vod_id'].toString();
       final recovered = jsonDecode(await invoke(
           site, 'detailContent', [id, expectedTitle, expectedYear],
-          cancellation: cancellation, allowDetailRecovery: false));
+          cancellation: cancellation,
+          allowDetailRecovery: false,
+          onPartialDetail: onPartialDetail));
       final videos = recovered['list'];
       if (videos is List && videos.isNotEmpty && videos.first is Map) {
         final video = videos.first as Map;
@@ -419,6 +444,9 @@ class WoggSource {
       }
       throw const FormatException('玩偶原站暂时无法访问，请稍后重试或更新原订阅');
     }
+    if (detailWatch != null) {
+      _timing('html ready +${detailWatch.elapsedMilliseconds}ms');
+    }
     if (method == 'detailContent') {
       final actualTitle = document
               .querySelector('div.video-cover div.module-item-pic img')
@@ -445,7 +473,8 @@ class WoggSource {
       final id = args[0] is List
           ? (args[0] as List).first.toString()
           : args[0].toString();
-      return jsonEncode(await _detail(document, base, id, check, cancellation));
+      return jsonEncode(await _detail(document, base, id, check, cancellation,
+          stopwatch: detailWatch, onPartial: onPartialDetail));
     }
     final entries = _listing(document, base, search: method == 'searchContent');
     final result = <String, dynamic>{
@@ -516,8 +545,11 @@ class WoggSource {
     return result;
   }
 
-  Future<Map<String, dynamic>> _detail(Document doc, Uri base, String id,
-      void Function() check, Completer<void>? cancellation) async {
+  Future<Map<String, dynamic>> _detail(
+      Document doc, Uri base, String id, void Function() check,
+      Completer<void>? cancellation,
+      {Stopwatch? stopwatch,
+      void Function(String partialDetailJson)? onPartial}) async {
     final image = doc.querySelector('div.video-cover div.module-item-pic img');
     final title = image?.attributes['alt'] ?? _text(doc.querySelector('h1'));
     final video = <String, dynamic>{
@@ -589,20 +621,79 @@ class WoggSource {
       label = '$label $index';
       jobs.add((share: share, label: label));
     }
-    final results = List<Map<String, dynamic>?>.filled(jobs.length, null);
-    final failures = List<Map<String, String>?>.filled(jobs.length, null);
+    final elapsed = stopwatch ?? (Stopwatch()..start());
+    // Resolve the user's preferred/logged-in drives first: the detail page can
+    // stream the first playable line as soon as one share completes, so a
+    // broken or unauthenticated drive should never sit at the front of the
+    // queue. Without a preference profile the original site order is kept.
+    var orderedJobs = jobs;
+    if (jobs.length > 1) {
+      var preferredOrder = const ['quark', 'uc', 'baidu', 'ali'];
+      var prioritizeLoggedIn = true;
+      var hasCustomOrder = false;
+      var loggedInProviders = <String>{};
+      try {
+        final profile = await sharePriorityReader?.call();
+        if (profile != null) {
+          preferredOrder = profile.order;
+          prioritizeLoggedIn = profile.prioritizeLoggedIn;
+          hasCustomOrder = profile.hasCustomOrder;
+          loggedInProviders = profile.loggedIn;
+        }
+      } catch (_) {
+        // Unavailable preference storage must never block detail loading.
+      }
+      if (loggedInProviders.isNotEmpty || hasCustomOrder) {
+        int sharePriority(String? share) {
+          final provider = _shareProvider(share ?? '');
+          if (provider == null) return 100;
+          final orderIdx = preferredOrder.indexOf(provider);
+          final rank = orderIdx < 0 ? 50 : orderIdx;
+          if (!prioritizeLoggedIn || loggedInProviders.isEmpty) return rank;
+          return loggedInProviders.contains(provider) ? rank : 10 + rank;
+        }
+
+        final indexedJobs = jobs.indexed.toList()
+          ..sort((a, b) {
+            final cmp = sharePriority(a.$2.share)
+                .compareTo(sharePriority(b.$2.share));
+            return cmp != 0 ? cmp : a.$1.compareTo(b.$1);
+          });
+        orderedJobs = [for (final entry in indexedJobs) entry.$2];
+      }
+    }
+    _timing('detail shares=${orderedJobs.length} '
+        '+${elapsed.elapsedMilliseconds}ms');
+    final results =
+        List<Map<String, dynamic>?>.filled(orderedJobs.length, null);
+    final failures =
+        List<Map<String, String>?>.filled(orderedJobs.length, null);
     final active = <Completer<void>>{};
     var cursor = 0;
+    var hasAnyPlayableShare = false;
     final subscription = cancellation?.future.asStream().listen((_) {
       for (final token in active.toList()) {
         if (!token.isCompleted) token.complete();
       }
     });
+    void emitPartial() {
+      if (onPartial == null) return;
+      try {
+        final partialLines =
+            results.whereType<Map<String, dynamic>>().toList();
+        onPartial(jsonEncode({
+          'list': [
+            {...video, 'lines': partialLines},
+          ],
+        }));
+      } catch (_) {}
+    }
+
     Future<void> worker() async {
-      while (cursor < jobs.length) {
+      while (cursor < orderedJobs.length) {
         check();
         final position = cursor++;
-        final job = jobs[position];
+        final job = orderedJobs[position];
         final token = Completer<void>();
         active.add(token);
         try {
@@ -612,8 +703,15 @@ class WoggSource {
               listShare(job.share!));
           final cancelled = token.future.then<List<CmsEpisode>>(
               (_) => throw const FormatException('分享读取已取消'));
+          // Deadline is fixed when this share starts: while nothing is
+          // playable yet wait the full window; once a line has streamed to the
+          // page, cap trailing slow shares so they cannot stall completion.
+          final deadline = hasAnyPlayableShare &&
+                  shareTimeout > _trailingShareTimeout
+              ? _trailingShareTimeout
+              : shareTimeout;
           final episodes = await Future.any([work, cancelled])
-              .timeout(shareTimeout, onTimeout: () {
+              .timeout(deadline, onTimeout: () {
             if (!token.isCompleted) token.complete();
             throw TimeoutException('原分享目录读取超时');
           });
@@ -630,6 +728,14 @@ class WoggSource {
                     })
                 .toList(),
           };
+          final nowMs = elapsed.elapsedMilliseconds;
+          final provider = _shareProvider(job.share ?? '') ?? '-';
+          _timing('share ok line=${job.label} provider=$provider '
+              'episodes=${episodes.length} +${nowMs}ms');
+          if (!hasAnyPlayableShare) {
+            hasAnyPlayableShare = true;
+            _timing('first playable +${nowMs}ms line=${job.label}');
+          }
           if (episodes.any((episode) =>
               episode.playbackSession['listingWarning'] is String &&
               (episode.playbackSession['listingWarning'] as String)
@@ -641,12 +747,16 @@ class WoggSource {
               'message': '目录返回不完整或总数不一致，已保留原网盘实际返回的视频，请稍后重试',
             };
           }
+          emitPartial();
         } catch (error) {
           check();
           failures[position] = {
             'line': job.label,
             'message': _classifyShareFailure(job.share, error),
           };
+          _timing('share failed line=${job.label} '
+              'provider=${_shareProvider(job.share ?? '') ?? '-'} '
+              'reason=${error.runtimeType} +${elapsed.elapsedMilliseconds}ms');
         } finally {
           active.remove(token);
         }
@@ -654,8 +764,10 @@ class WoggSource {
     }
 
     try {
-      await Future.wait(
-          [for (var i = 0; i < 3 && i < jobs.length; i++) worker()]);
+      await Future.wait([
+        for (var i = 0; i < _maxShareWorkers && i < orderedJobs.length; i++)
+          worker()
+      ]);
       check();
     } finally {
       await subscription?.cancel();
@@ -665,6 +777,8 @@ class WoggSource {
     }
     final lines = results.whereType<Map<String, dynamic>>().toList();
     final errors = failures.whereType<Map<String, String>>().toList();
+    _timing('all shares done lines=${lines.length} errors=${errors.length} '
+        '+${elapsed.elapsedMilliseconds}ms');
     if (lines.isEmpty) {
       final remarksText = '${video['vod_remarks'] ?? ''} ${_text(doc.querySelector('.video-info-header'))}';
       final isUpcoming = RegExp(r'敬请期待|即将上映|未上映|未开播').hasMatch(remarksText);

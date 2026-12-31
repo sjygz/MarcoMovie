@@ -70,7 +70,9 @@ class CatPawHost {
   bool get _useEmbeddedEngine =>
       _runtimeFallbackEmbedded ||
       (useEmbeddedRuntime ??
-          (OhosRuntime.isOhos && executable == null && bootstrap == null));
+          ((OhosRuntime.isOhos || Platform.isLinux) &&
+              executable == null &&
+              bootstrap == null));
 
   static String _stripWinExtendedPrefix(String path) {
     if (!Platform.isWindows) return path;

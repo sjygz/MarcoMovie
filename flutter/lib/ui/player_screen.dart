@@ -6471,6 +6471,13 @@ class _PlayerScreenState extends State<PlayerScreen>
             defaultTargetPlatform == TargetPlatform.macOS)) {
       return kernel == 'ijk' ? 'videotoolbox-copy' : 'videotoolbox';
     }
+    if (!kIsWeb && defaultTargetPlatform == TargetPlatform.linux) {
+      // Linux renders through the Predidit media-kit fork's GPU path: the
+      // isolated EGL context takes zero-copy decoder frames directly
+      // (VAAPI/NVDEC), so plain `auto` is both the fastest and the highest
+      // quality option here (mpv falls back to software automatically).
+      return 'auto';
+    }
     return switch (kernel) {
       'ijk' => 'auto-copy',
       'mpv' => 'auto-safe',

@@ -1,4 +1,5 @@
 import 'dart:async';
+import 'package:flutter/foundation.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:marco_movie/ui/desktop_player_window.dart';
@@ -11,6 +12,7 @@ void main() {
   late bool full;
   late bool failEntry;
   late bool delayTransitions;
+  late bool asyncLinuxState;
   late List<({bool full, Completer<void> done})> transitions;
 
   setUp(() {
@@ -18,6 +20,7 @@ void main() {
     full = false;
     failEntry = false;
     delayTransitions = false;
+    asyncLinuxState = false;
     transitions = [];
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, (call) async {
@@ -39,6 +42,10 @@ void main() {
               final done = Completer<void>();
               transitions.add((full: target, done: done));
               unawaited(done.future.then((_) => complete()));
+            } else if (asyncLinuxState) {
+              // Wayland: GTK only reports the new state after the compositor's
+              // configure event, i.e. some frames after setFullScreen returns.
+              Timer(const Duration(milliseconds: 120), complete);
             } else {
               complete();
             }
@@ -50,6 +57,8 @@ void main() {
   tearDown(() async {
     delayTransitions = false;
     failEntry = false;
+    asyncLinuxState = false;
+    debugDefaultTargetPlatformOverride = null;
     await window.close();
     TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
         .setMockMethodCallHandler(channel, null);
@@ -188,6 +197,22 @@ void main() {
         'titleBarStyle': 'hidden',
         'windowButtonVisibility': true,
       });
+    },
+  );
+
+  test(
+    'Linux waits for the asynchronous Wayland fullscreen state',
+    () async {
+      debugDefaultTargetPlatformOverride = TargetPlatform.linux;
+      asyncLinuxState = true;
+      window = DesktopPlayerWindow(macOS: false, immersiveFrame: false);
+      await window.initialize();
+      await window.toggle();
+      expect(window.fullscreen, true);
+      expect(full, true);
+      expect(await window.exitFullscreen(), true);
+      expect(window.fullscreen, false);
+      expect(full, false);
     },
   );
 }
